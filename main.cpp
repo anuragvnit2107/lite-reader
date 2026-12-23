@@ -21,6 +21,7 @@
 #include "imgui_impl_win32.h"
 #include "imgui_impl_dx11.h"
 #include <mupdf/fitz.h>
+#include "logo_data.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
@@ -32,6 +33,8 @@ static ID3D11RenderTargetView* g_rtv;
 static ID3D11BlendState* g_multiply;
 static UINT g_resizeW, g_resizeH;
 static std::wstring g_pendingFile;
+static ID3D11ShaderResourceView* g_logo = nullptr;
+static HWND g_hwnd = nullptr;
 
 static void create_target()
 {
@@ -73,6 +76,28 @@ static bool init_d3d(HWND hwnd)
     b.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
     g_dev->CreateBlendState(&b, &g_multiply);
     return true;
+}
+
+// Uploads the embedded logo pixels as a GPU texture
+static void create_logo()
+{
+    D3D11_TEXTURE2D_DESC d = {};
+    d.Width = LOGO_W;
+    d.Height = LOGO_H;
+    d.MipLevels = 1;
+    d.ArraySize = 1;
+    d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    d.SampleDesc.Count = 1;
+    d.Usage = D3D11_USAGE_IMMUTABLE;
+    d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA data = {};
+    data.pSysMem = LOGO_RGBA;
+    data.SysMemPitch = LOGO_W * 4;
+    ID3D11Texture2D* tex = nullptr;
+    if (SUCCEEDED(g_dev->CreateTexture2D(&d, &data, &tex))) {
+        g_dev->CreateShaderResourceView(tex, nullptr, &g_logo);
+        tex->Release();
+    }
 }
 
 static void multiply_callback(const ImDrawList*, const ImDrawCmd*)
@@ -555,6 +580,57 @@ static bool sidebar(float top, float width, float height)
     return more;
 }
 
+static void dashed_line(ImDrawList* d, ImVec2 a, ImVec2 b, ImU32 col)
+{
+    float len = sqrtf((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y));
+    if (len < 1) return;
+    ImVec2 dir((b.x - a.x) / len, (b.y - a.y) / len);
+    for (float t = 0; t < len; t += 12 * S) {
+        float e = std::min(t + 8 * S, len);
+        d->AddLine(ImVec2(a.x + dir.x * t, a.y + dir.y * t),
+                   ImVec2(a.x + dir.x * e, a.y + dir.y * e), col, 2 * S);
+    }
+}
+
+// Shown when no PDF is open: logo, open button, drop zone
+static void empty_state(ImVec2 size)
+{
+    float logo = std::min(size.y * 0.32f, 260 * S);
+    float btnW = 240 * S, btnH = 46 * S;
+    float dropW = 360 * S, dropH = 180 * S;
+    float gap = 22 * S;
+    float total = logo + gap + btnH + gap + dropH;
+    float y = std::max(20 * S, (size.y - total) / 2);
+
+    ImGui::SetCursorPos(ImVec2((size.x - logo) / 2, y));
+    ImGui::Image((ImTextureID)(intptr_t)g_logo, ImVec2(logo, logo));
+    y += logo + gap;
+
+    ImGui::SetCursorPos(ImVec2((size.x - btnW) / 2, y));
+    ImGui::PushStyleColor(ImGuiCol_Button, ACCENT);
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, rgb(255, 100, 50));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, rgb(200, 60, 20));
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 1, 1, 1));
+    if (ImGui::Button("Open a PDF", ImVec2(btnW, btnH))) g_pendingFile = ask_file(g_hwnd);
+    ImGui::PopStyleColor(4);
+    y += btnH + gap;
+
+    ImGui::SetCursorPos(ImVec2((size.x - dropW) / 2, y));
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    ImDrawList* d = ImGui::GetWindowDrawList();
+    ImU32 border = ImGui::GetColorU32(rgb(220, 150, 130));
+    ImVec2 q(p.x + dropW, p.y + dropH);
+    dashed_line(d, p, ImVec2(q.x, p.y), border);
+    dashed_line(d, ImVec2(q.x, p.y), q, border);
+    dashed_line(d, q, ImVec2(p.x, q.y), border);
+    dashed_line(d, ImVec2(p.x, q.y), p, border);
+
+    const char* hint = "Drag a PDF here";
+    ImVec2 t = ImGui::CalcTextSize(hint);
+    ImGui::SetCursorPos(ImVec2((size.x - t.x) / 2, y + (dropH - t.y) / 2));
+    ImGui::TextUnformatted(hint);
+}
+
 // Returns true if another page still has to be rendered
 static bool viewer(ImVec2 pos, ImVec2 size)
 {
@@ -569,10 +645,7 @@ static bool viewer(ImVec2 pos, ImVec2 size)
     ImGui::PopStyleVar();
 
     if (!doc) {
-        const char* msg = "Drop a PDF here or press Ctrl+O";
-        ImVec2 t = ImGui::CalcTextSize(msg);
-        ImGui::SetCursorPos(ImVec2((size.x - t.x) / 2, (size.y - t.y) / 2));
-        ImGui::TextUnformatted(msg);
+        empty_state(size);
     } else {
         int n = (int)sizes.size();
         float gap = 12 * S;
@@ -697,11 +770,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     ImGui_ImplWin32_EnableDpiAwareness();
     WNDCLASSEXW wc = { sizeof wc, CS_CLASSDC, wnd_proc, 0, 0, inst };
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
+    wc.hIconSm = wc.hIcon;
     wc.lpszClassName = L"LiteReader";
     RegisterClassExW(&wc);
     HWND hwnd = CreateWindowW(wc.lpszClassName, L"LiteReader", WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT, 1280, 800, nullptr, nullptr, inst, nullptr);
+    g_hwnd = hwnd;
     if (!init_d3d(hwnd)) return 1;
+    create_logo();
 
     ctx = fz_new_context(nullptr, nullptr, 32 << 20);
     if (!ctx) return 1;
@@ -780,6 +857,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
 
     release(pages);
     release(thumbs);
+    if (g_logo) g_logo->Release();
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();
